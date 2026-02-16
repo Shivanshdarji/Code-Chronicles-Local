@@ -14,6 +14,7 @@ interface Player {
     isEliminated: boolean;
     submittedCode: Command[] | null;
     distanceToSatellite: number;
+    hasSubmitted?: boolean;
 }
 
 interface GameState {
@@ -27,7 +28,6 @@ interface GameState {
     currentTurnPlayer: string | null;
     isHost: boolean;
     winner: { id: string; name: string; color: string } | null;
-    allPlayersCommands?: Array<{ id: string; name: string; color: string; commands: any[] }>;
 }
 
 export function useMultiplayer() {
@@ -64,7 +64,7 @@ export function useMultiplayer() {
         });
 
         // Player events
-        newSocket.on('player-joined', ({ players, newPlayer }) => {
+        newSocket.on('player-joined', ({ players }) => {
             setGameState(prev => ({
                 ...prev,
                 players: players
@@ -112,14 +112,20 @@ export function useMultiplayer() {
 
         newSocket.on('code-submitted', ({ playerId, playerName }) => {
             console.log(`${playerName} submitted code`);
+            setGameState(prev => ({
+                ...prev,
+                players: prev.players.map(p =>
+                    p.id === playerId ? { ...p, hasSubmitted: true } : p
+                )
+            }));
         });
 
         newSocket.on('execution-started', ({ players }) => {
             setGameState(prev => ({
                 ...prev,
                 gamePhase: 'executing',
-                // Store all players' commands for parallel execution
-                allPlayersCommands: players
+                // Update players with their submitted code so we can render/execute
+                players: players
             }));
         });
 
@@ -177,9 +183,22 @@ export function useMultiplayer() {
                 gamePhase,
                 codingTimer: 30,
                 winner: null,
-                allPlayersCommands: undefined
+                players: prev.players.map(p => ({ ...p, submittedCode: null, hasSubmitted: false }))
             }));
         });
+
+        newSocket.on('coding-phase-restarted', ({ codingTimer }) => {
+            setGameState(prev => ({
+                ...prev,
+                gamePhase: 'coding',
+                codingTimer,
+                // Reset submission status in local state for UI
+                currentPlayer: prev.currentPlayer ? { ...prev.currentPlayer, submittedCode: null, hasSubmitted: false } : null,
+                players: prev.players.map(p => ({ ...p, submittedCode: null, hasSubmitted: false }))
+            }));
+        });
+
+        setGameState(prev => ({ ...prev, hasSubmitted: false })); // Reset local submission state if tracked
 
         return () => {
             newSocket.close();
@@ -193,13 +212,13 @@ export function useMultiplayer() {
                 return;
             }
 
-            socketRef.current.emit('create-room', playerName, (response: any) => {
+            socketRef.current.emit('create-room', playerName, (response: { success: boolean; roomId?: string; player?: Player; error?: string }) => {
                 if (response.success) {
                     setGameState(prev => ({
                         ...prev,
-                        roomId: response.roomId,
-                        currentPlayer: response.player,
-                        players: [response.player],
+                        roomId: response.roomId || null,
+                        currentPlayer: response.player || null,
+                        players: response.player ? [response.player] : [],
                         isHost: true
                     }));
                 }
@@ -215,12 +234,12 @@ export function useMultiplayer() {
                 return;
             }
 
-            socketRef.current.emit('join-room', roomId, playerName, (response: any) => {
+            socketRef.current.emit('join-room', roomId, playerName, (response: { success: boolean; roomId?: string; player?: Player; error?: string }) => {
                 if (response.success) {
                     setGameState(prev => ({
                         ...prev,
-                        roomId: response.roomId,
-                        currentPlayer: response.player,
+                        roomId: response.roomId || null,
+                        currentPlayer: response.player || null,
                         isHost: false
                     }));
                 }
@@ -264,6 +283,11 @@ export function useMultiplayer() {
         socketRef.current.emit('start-next-level', gameState.roomId);
     }, [gameState.roomId]);
 
+    const reportExecutionFinished = useCallback(() => {
+        if (!socketRef.current || !gameState.roomId) return;
+        socketRef.current.emit('player-execution-finished', gameState.roomId);
+    }, [gameState.roomId]);
+
     return {
         connected,
         gameState,
@@ -275,6 +299,7 @@ export function useMultiplayer() {
         updatePosition,
         playerReachedSatellite,
         playerCrashed,
-        startNextLevel
+        startNextLevel,
+        reportExecutionFinished
     };
 }

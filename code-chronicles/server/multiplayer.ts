@@ -12,6 +12,7 @@ interface Player {
   isEliminated: boolean;
   submittedCode: any[] | null;
   distanceToSatellite: number;
+  hasFinishedExecution?: boolean;
 }
 
 interface GameRoom {
@@ -28,6 +29,7 @@ interface GameRoom {
 
 const PORT = 3001;
 const rooms = new Map<string, GameRoom>();
+const timers = new Map<string, NodeJS.Timeout>(); // Track active timers per room
 
 // Player colors for visual distinction
 const PLAYER_COLORS = [
@@ -42,12 +44,26 @@ function generateRoomId(): string {
 
 function randomSatellitePosition(level: number = 1): [number, number, number] {
   const angle = Math.random() * Math.PI * 2;
-  // Increase distance based on level
-  const baseDistance = 50;
-  const levelBonus = (level - 1) * 20; // +20 units per level
-  const dist = baseDistance + levelBonus + Math.random() * 30;
+
+  // Difficulty Scaling: 
+  // Level 1-5: Close range (50-100)
+  // Level 6-10: Medium range (100-200)
+  // Level 11-20: Long range (200-400) + Complex angles
+
+  let minBase = 50;
+  let maxBase = 100;
+
+  if (level > 5) { minBase = 100; maxBase = 200; }
+  if (level > 10) { minBase = 200; maxBase = 400; }
+
+  const dist = minBase + Math.random() * (maxBase - minBase);
+
+  // Ensure we don't go too far for now (keep within Scene bounds roughly or expand scene)
+  // Clamping to 400 for safety as boundary is around 100-200 in current scene setting but let's assume scene expands
+
   const x = Math.sin(angle) * dist;
   const z = Math.cos(angle) * dist;
+
   return [x, 5, z];
 }
 
@@ -271,6 +287,22 @@ io.on('connection', (socket) => {
       playerId: socket.id,
       playerName: player.name
     });
+
+    // Check if all players are eliminated (Game Over / Draw?)
+    // For now, let's keep it simple. If eliminated, they just spectate.
+    checkRoundCompletion(roomId);
+  });
+
+  socket.on('player-execution-finished', (roomId: string) => {
+    const room = rooms.get(roomId);
+    if (!room || room.gamePhase !== 'executing') return;
+
+    const player = room.players.get(socket.id);
+    if (!player) return;
+
+    player.hasFinishedExecution = true;
+
+    checkRoundCompletion(roomId);
   });
 
   socket.on('start-next-level', (roomId: string) => {
@@ -302,8 +334,17 @@ io.on('connection', (socket) => {
 
         // Delete empty rooms
         if (room.players.size === 0) {
+          // Clear any active timer
+          const timer = timers.get(roomId);
+          if (timer) {
+            clearInterval(timer);
+            timers.delete(roomId);
+          }
           rooms.delete(roomId);
           console.log(`Room ${roomId} deleted (empty)`);
+        } else {
+          // Check if game should proceed (e.g. if the disconnected player was the last one running)
+          checkRoundCompletion(roomId);
         }
       }
     });
@@ -314,6 +355,13 @@ function startCodingTimer(roomId: string) {
   const room = rooms.get(roomId);
   if (!room) return;
 
+  // Clear any existing timer for this room
+  const existingTimer = timers.get(roomId);
+  if (existingTimer) {
+    clearInterval(existingTimer);
+    console.log(`Cleared existing timer for room ${roomId}`);
+  }
+
   const interval = setInterval(() => {
     room.codingTimer--;
 
@@ -321,9 +369,13 @@ function startCodingTimer(roomId: string) {
 
     if (room.codingTimer <= 0) {
       clearInterval(interval);
+      timers.delete(roomId);
       startExecution(roomId);
     }
   }, 1000);
+
+  timers.set(roomId, interval);
+  console.log(`Started coding timer for room ${roomId} at ${room.codingTimer} seconds`);
 }
 
 function startExecution(roomId: string) {
@@ -386,23 +438,50 @@ function startNextLevel(roomId: string) {
   startCodingTimer(roomId);
 }
 
-function endRound(roomId: string) {
-  const room = rooms.get(roomId);
-  if (!room || room.winner) return;
 
-  // Reset for next round
-  room.currentRound++;
+
+
+function checkRoundCompletion(roomId: string) {
+  const room = rooms.get(roomId);
+  if (!room || room.gamePhase !== 'executing') return;
+
+  // Check if ALL active players have finished execution or are eliminated
+  // Players who are NOT ready are ignored (they are spectators)
+  const activePlayers = Array.from(room.players.values()).filter(p => p.isReady);
+
+  if (activePlayers.length === 0) {
+    // Should not happen if game is running, but safety check
+    return;
+  }
+
+  const allFinished = activePlayers.every(p => p.hasFinishedExecution || p.isEliminated);
+
+  if (allFinished) {
+    // Loop back to coding phase if no winner
+    if (!room.winner) {
+      restartCodingPhase(roomId);
+    }
+  }
+}
+
+function restartCodingPhase(roomId: string) {
+  const room = rooms.get(roomId);
+  if (!room) return;
+
   room.gamePhase = 'coding';
   room.codingTimer = 30;
-  room.currentTurnIndex = 0;
 
-  // Clear submitted code
+  // Reset submission status but KEEP positions
   room.players.forEach(player => {
     player.submittedCode = null;
+    player.hasFinishedExecution = false;
+    // Note: Eliminated players say eliminated until next level? 
+    // Usually in these games, crashing resets you to start OR you wait.
+    // For now, let's KEEP them eliminated until Next Level starts.
   });
 
-  io.to(roomId).emit('round-ended', {
-    nextRound: room.currentRound
+  io.to(roomId).emit('coding-phase-restarted', {
+    codingTimer: room.codingTimer
   });
 
   startCodingTimer(roomId);
